@@ -8,20 +8,29 @@ const net = require('net');
 const path = require('path');
 const crypto = require('crypto');
 const { Buffer } = require('buffer');
-const { exec, execSync } = require('child_process');
+const { spawn } = require('child_process');
 const { WebSocket, createWebSocketStream } = require('ws');
-const UUID = process.env.UUID || '5efabea4-f6d4-91fd-b8f0-17e004c89c60'; // 运行哪吒v1,在不同的平台需要改UUID,否则会被覆盖
+
+// Abasthan injects PORT and routes public HTTPS traffic to it. Keep secrets in
+// environment variables instead of committing a shared default UUID.
+const UUID = (process.env.UUID || '').trim();
+if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(UUID)) {
+  console.error('UUID environment variable must be set to a valid UUID.');
+  process.exit(1);
+}
 const NEZHA_SERVER = process.env.NEZHA_SERVER || '';       // 哪吒v1填写形式：nz.abc.com:8008   哪吒v0填写形式：nz.abc.com
 const NEZHA_PORT = process.env.NEZHA_PORT || '';           // 哪吒v1没有此变量，v0的agent端口为{443,8443,2096,2087,2083,2053}其中之一时开启tls
-const NEZHA_KEY = process.env.NEZHA_KEY || '';             // v1的NZ_CLIENT_SECRET或v0的agent端口                
-const DOMAIN = process.env.DOMAIN || 'your-domain.com';    // 填写项目域名或已反代的域名，不带前缀，建议填已反代的域名
-const AUTO_ACCESS = process.env.AUTO_ACCESS || false;      // 是否开启自动访问保活,false为关闭,true为开启,需同时填写DOMAIN变量
-const WSPATH = process.env.WSPATH || UUID.slice(0, 8);     // 节点路径，默认获取uuid前8位
-const SUB_PATH = process.env.SUB_PATH || 'sub';            // 获取节点的订阅路径
+const NEZHA_KEY = process.env.NEZHA_KEY || '';             // v1的NZ_CLIENT_SECRET或v0的agent端口
+const DOMAIN = (process.env.DOMAIN || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+const AUTO_ACCESS = String(process.env.AUTO_ACCESS || 'false').toLowerCase() === 'true';
+const cleanPath = (value, fallback) => String(value || fallback).trim().replace(/^\/+|\/+$/g, '') || fallback;
+const WSPATH = cleanPath(process.env.WSPATH, UUID.slice(0, 8));
+const SUB_PATH = cleanPath(process.env.SUB_PATH, 'sub');
 const NAME = process.env.NAME || '';                       // 节点名称
-const PORT = process.env.PORT || 3000;                     // http和ws服务端口
+const PORT = parseInt(process.env.PORT || '3000', 10);     // Abasthan 注入的内部监听端口
+const HOST = process.env.HOST || '0.0.0.0';
 
-let uuid = UUID.replace(/-/g, ""), CurrentDomain = DOMAIN, Tls = 'tls', CurrentPort = 443, ISP = '';
+let uuid = UUID.replace(/-/g, ''), ISP = '';
 const DNS_SERVERS = ['8.8.4.4', '1.1.1.1'];
 const BLOCKED_DOMAINS = [
   'speedtest.net', 'fast.com', 'speedtest.cn', 'speed.cloudflare.com', 'speedof.me',
@@ -39,12 +48,12 @@ function isBlockedDomain(host) {
 
 async function getisp() {
   try {
-    const res = await axios.get('https://api.ip.sb/geoip', { headers: { 'User-Agent': 'Mozilla/5.0', timeout: 3000 }});
+    const res = await axios.get('https://api.ip.sb/geoip', { timeout: 3000, headers: { 'User-Agent': 'Mozilla/5.0' } });
     const data = res.data;
     ISP = `${data.country_code}-${data.isp}`.replace(/ /g, '_');
   } catch (e) {
     try {
-      const res2 = await axios.get('http://ip-api.com/json', { headers: { 'User-Agent': 'Mozilla/5.0', timeout: 3000 }});
+      const res2 = await axios.get('http://ip-api.com/json', { timeout: 3000, headers: { 'User-Agent': 'Mozilla/5.0' } });
       const data2 = res2.data;
       ISP = `${data2.countryCode}-${data2.org}`.replace(/ /g, '_');
     } catch (e2) {
@@ -53,24 +62,30 @@ async function getisp() {
   }
 }
 
-async function getip() {
-  if (!DOMAIN || DOMAIN === 'your-domain.com') {
-      try {
-          const res = await axios.get('https://api-ipv4.ip.sb/ip', { timeout: 5000 });
-          const ip = res.data.trim();
-          CurrentDomain = ip, Tls = 'none', CurrentPort = PORT;
-      } catch (e) {
-          console.error('Failed to get IP', e.message);
-          CurrentDomain = 'cahnge-your-domain.com', Tls = 'tls', CurrentPort = 443;
-      }
-  } else {
-      CurrentDomain = DOMAIN, Tls = 'tls', CurrentPort = 443;
+function publicEndpoint(req) {
+  // On Abasthan the app port is not public. Clients must use the HTTPS edge
+  // on 443, while the process itself listens on the injected PORT.
+  if (DOMAIN) return { domain: DOMAIN, tls: 'tls', port: 443 };
+
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const hostHeader = forwardedHost || String(req.headers.host || '').trim();
+  const domain = hostHeader.replace(/:\d+$/, '');
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const isLocal = domain === 'localhost' || domain === '127.0.0.1' || domain === '::1';
+  if (!domain || isLocal || forwardedProto === 'http') {
+    return { domain: domain || '127.0.0.1', tls: 'none', port: PORT };
   }
+  return { domain, tls: 'tls', port: 443 };
 }
 
 // http route
 const httpServer = http.createServer(async (req, res) => {
-  if (req.url === '/') {
+  const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+  if (pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('ok');
+    return;
+  } else if (pathname === '/') {
     const filePath = path.join(__dirname, 'index.html');
     fs.readFile(filePath, 'utf8', (err, content) => {
       if (err) {
@@ -82,8 +97,9 @@ const httpServer = http.createServer(async (req, res) => {
       res.end(content);
     });
     return;
-  } else if (req.url === `/${SUB_PATH}`) {
-    await getisp();await getip();
+  } else if (pathname === `/${SUB_PATH}`) {
+    await getisp();
+    const { domain: CurrentDomain, tls: Tls, port: CurrentPort } = publicEndpoint(req);
     const namePart = NAME ? `${NAME}-${ISP}` : ISP;
     const tlsParam = Tls === 'tls' ? 'tls' : 'none';
     const ssTlsParam = Tls === 'tls' ? 'tls;' : '';
@@ -375,124 +391,93 @@ const getDownloadUrl = () => {
   }
 };
 
+const nezhaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-sw-nezha-'));
+const nezhaBin = path.join(nezhaDir, 'npm');
+const nezhaConfig = path.join(nezhaDir, 'config.yaml');
+
 const downloadFile = async () => {
-  if (!NEZHA_SERVER && !NEZHA_KEY) return;
-
-  try {
-    const url = getDownloadUrl();
-    const response = await axios({
-      method: 'get',
-      url: url,
-      responseType: 'stream'
-    });
-
-    const writer = fs.createWriteStream('npm');
+  const response = await axios({
+    method: 'get',
+    url: getDownloadUrl(),
+    responseType: 'stream',
+    timeout: 30000
+  });
+  await new Promise((resolve, reject) => {
+    const writer = fs.createWriteStream(nezhaBin, { mode: 0o755 });
     response.data.pipe(writer);
-
-    return new Promise((resolve, reject) => {
-      writer.on('finish', () => {
-        console.log('npm download successfully');
-        exec('chmod +x npm', (err) => {
-          if (err) reject(err);
-          resolve();
-        });
-      });
-      writer.on('error', reject);
-    });
-  } catch (err) {
-    throw err;
-  }
+    writer.on('finish', resolve);
+    writer.on('error', reject);
+    response.data.on('error', reject);
+  });
+  fs.chmodSync(nezhaBin, 0o755);
 };
 
 const runnz = async () => {
-  try {
-    const status = execSync('ps aux | grep -v "grep" | grep "./[n]pm"', { encoding: 'utf-8' });
-    if (status.trim() !== '') {
-      console.log('npm is already running, skip running...');
-      return;
-    }
-  } catch (e) {
-    // 进程不存在时继续运行nezha
-  }
+  if (!NEZHA_SERVER || !NEZHA_KEY) return;
 
-  await downloadFile();
-  let command = '';
-  let tlsPorts = ['443', '8443', '2096', '2087', '2083', '2053'];
-  if (NEZHA_SERVER && NEZHA_PORT && NEZHA_KEY) {
-    const NEZHA_TLS = tlsPorts.includes(NEZHA_PORT) ? '--tls' : '';
-    command = `setsid nohup ./npm -s ${NEZHA_SERVER}:${NEZHA_PORT} -p ${NEZHA_KEY} ${NEZHA_TLS} --disable-auto-update --report-delay 4 --skip-conn --skip-procs >/dev/null 2>&1 &`;
-  } else if (NEZHA_SERVER && NEZHA_KEY) {
-    if (!NEZHA_PORT) {
+  try {
+    await downloadFile();
+    const tlsPorts = ['443', '8443', '2096', '2087', '2083', '2053'];
+    let args;
+    if (NEZHA_PORT) {
+      args = ['-s', `${NEZHA_SERVER}:${NEZHA_PORT}`, '-p', NEZHA_KEY];
+      if (tlsPorts.includes(NEZHA_PORT)) args.push('--tls');
+      args.push('--disable-auto-update', '--report-delay', '4', '--skip-conn', '--skip-procs');
+    } else {
       const port = NEZHA_SERVER.includes(':') ? NEZHA_SERVER.split(':').pop() : '';
-      const NZ_TLS = tlsPorts.includes(port) ? 'true' : 'false';
-      const configYaml = `client_secret: ${NEZHA_KEY}
-debug: false
-disable_auto_update: true
-disable_command_execute: false
-disable_force_update: true
-disable_nat: false
-disable_send_query: false
-gpu: false
-insecure_tls: true
-ip_report_period: 1800
-report_delay: 4
-server: ${NEZHA_SERVER}
-skip_connection_count: true
-skip_procs_count: true
-temperature: false
-tls: ${NZ_TLS}
-use_gitee_to_upgrade: false
-use_ipv6_country_code: false
-uuid: ${UUID}`;
-
-      fs.writeFileSync('config.yaml', configYaml);
+      const nzTls = tlsPorts.includes(port) ? 'true' : 'false';
+      const configYaml = [
+        `client_secret: ${NEZHA_KEY}`,
+        'debug: false',
+        'disable_auto_update: true',
+        'disable_command_execute: false',
+        'disable_force_update: true',
+        'disable_nat: false',
+        'disable_send_query: false',
+        'gpu: false',
+        'insecure_tls: true',
+        'ip_report_period: 1800',
+        'report_delay: 4',
+        `server: ${NEZHA_SERVER}`,
+        'skip_connection_count: true',
+        'skip_procs_count: true',
+        'temperature: false',
+        `tls: ${nzTls}`,
+        'use_gitee_to_upgrade: false',
+        'use_ipv6_country_code: false',
+        `uuid: ${UUID}`
+      ].join('\n');
+      fs.writeFileSync(nezhaConfig, configYaml, { mode: 0o600 });
+      args = ['-c', nezhaConfig];
     }
-    command = `setsid nohup ./npm -c config.yaml >/dev/null 2>&1 &`;
-  } else {
-    // console.log('NEZHA variable is empty, skip running');
-    return;
-  }
 
-  try {
-    exec(command, { shell: '/bin/bash' }, (err) => {
-      if (err) console.error('npm running error:', err);
-      else console.log('npm is running');
-    });
-  } catch (error) {
-    console.error(`error: ${error}`);
+    const child = spawn(nezhaBin, args, { detached: true, stdio: 'ignore' });
+    child.on('error', err => console.error('Nezha agent failed to start:', err.message));
+    child.unref();
+    console.log('Nezha agent started');
+  } catch (err) {
+    // Nezha is optional; its failure must not stop the Web Service.
+    console.error('Nezha agent skipped:', err.message);
   }
 };
 
 async function addAccessTask() {
-  if (!AUTO_ACCESS) return;
-
-  if (!DOMAIN) {
-    return;
-  }
+  if (!AUTO_ACCESS || !DOMAIN) return;
   const fullURL = `https://${DOMAIN}/${SUB_PATH}`;
   try {
-    const res = await axios.post("https://oooo.serv00.net/add-url", {
-      url: fullURL
-    }, {
-      headers: {
-        'Content-Type': 'application/json'
-      }
+    await axios.post('https://oooo.serv00.net/add-url', { url: fullURL }, {
+      timeout: 10000,
+      headers: { 'Content-Type': 'application/json' }
     });
     console.log('Automatic Access Task added successfully');
   } catch (error) {
-    // console.error('Error adding Task:', error.message);
+    console.error('Automatic Access Task failed:', error.message);
   }
 }
 
-const delFiles = () => {
-  ['npm', 'config.yaml'].forEach(file => fs.unlink(file, () => { }));
-};
-
-httpServer.listen(PORT, () => {
+httpServer.listen(PORT, HOST, () => {
+  console.log(`Listening on ${PORT}`);
+  console.log(`Server is running on ${HOST}:${PORT}`);
   runnz();
-  setTimeout(() => {
-    delFiles();
-  }, 180000);
   addAccessTask();
-  console.log(`Server is running on port ${PORT}`);
 });
